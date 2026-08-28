@@ -1,0 +1,543 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Centinela - Auto-Remediacion de Seguridad con Amazon Bedrock.
+  Arquitectura Event-Driven: CloudTrail -> EventBridge -> Lambda -> Bedrock (Claude)
+  -> remediacion automatica (boto3) + notificacion (SNS). Incluye demo web comparativa
+  (alerta tradicional vs Arquitecto de Seguridad IA).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: centinela
+    Description: Nombre base para todos los recursos del taller
+
+  DeployBucketName:
+    Type: String
+    Description: >
+      Bucket S3 donde deploy.sh subio los ZIP de las Lambdas (analyzer.zip y
+      web_lambda.zip). Lo crea el script antes de desplegar el stack.
+
+  AnalyzerLambdaS3Key:
+    Type: String
+    Default: analyzer.zip
+    Description: Clave S3 del ZIP de la Lambda analizadora/remediadora (Python)
+
+  WebLambdaS3Key:
+    Type: String
+    Default: web_lambda.zip
+    Description: Clave S3 del ZIP de la Lambda de la demo web (Node.js)
+
+  ModelId:
+    Type: String
+    Default: "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    Description: >
+      Cross-region inference profile de Claude Sonnet 4.5. Enruta a us-east-1,
+      us-east-2 o us-west-2 segun capacidad. Solo hay que habilitar el modelo
+      una vez en tu region.
+
+  AutoRemediate:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Si es 'true', la Lambda revoca automaticamente la regla insegura cuando el
+      Arquitecto IA lo recomienda. Si es 'false', solo analiza y notifica (no toca
+      nada). El taller arranca en 'true' para que la remediacion sea el momento "wow".
+
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: >
+      (Opcional) Email para recibir las alertas via SNS. Si lo dejas vacio, las
+      alertas solo quedan en CloudWatch Logs y en el topic SNS (puedes suscribirte
+      despues). Si lo llenas, AWS te enviara un correo de confirmacion de suscripcion.
+
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: >
+      (Opcional) ARN de un Permission Boundary IAM. Se aplica a los roles que crea
+      este stack. Util en escenarios multi-tenant (un taller, una cuenta, varios
+      usuarios IAM aislados). Dejar vacio en modo single-tenant normal.
+
+  VpcId:
+    Type: String
+    Default: ""
+    Description: >
+      VPC donde se crean los Security Groups INSEGUROS de demostracion (los
+      "problemas" que se remedian en la demo). deploy.sh resuelve automaticamente
+      la VPC por defecto. Si se deja vacio, NO se crean los SGs de demo.
+
+Conditions:
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+  HasVpc: !Not [!Equals [!Ref VpcId, ""]]
+
+Resources:
+
+  # ═════════════════════════════════════════════════════════════
+  # 1. DETECCION EN TIEMPO REAL — CloudTrail
+  #    CloudTrail registra las llamadas a la API (eventos de gestion).
+  #    Con un trail activo, EventBridge recibe esos eventos como
+  #    "AWS API Call via CloudTrail" y puede dispararnos una Lambda.
+  # ═════════════════════════════════════════════════════════════
+
+  # Bucket donde CloudTrail deposita sus logs. Sin BucketName explicito:
+  # CloudFormation autogenera un nombre unico (inmune al namespace S3 que
+  # se retiene 1-5 min tras un delete).
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Los logs del taller no nos sirven a largo plazo: caducan en 1 dia.
+          - Id: ExpiraLogsTaller
+            Status: Enabled
+            ExpirationInDays: 1
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail"
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail"
+
+  SecurityTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub "${ProjectName}-trail"
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      # Single-region (us-east-1) para mantenerlo simple y barato. La primera
+      # copia de eventos de gestion en un trail no tiene costo adicional.
+      IsMultiRegionTrail: false
+      IncludeGlobalServiceEvents: false
+      EnableLogFileValidation: false
+      EventSelectors:
+        # Solo eventos de ESCRITURA: AuthorizeSecurityGroupIngress es un evento
+        # write. Filtrar aqui reduce ruido y costo.
+        - ReadWriteType: WriteOnly
+          IncludeManagementEvents: true
+
+  # ═════════════════════════════════════════════════════════════
+  # 2. NOTIFICACION — Topic SNS
+  #    La Lambda publica aqui el analisis del Arquitecto IA. Si das un
+  #    email como parametro, te suscribe automaticamente.
+  # ═════════════════════════════════════════════════════════════
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-alertas"
+      DisplayName: Centinela SecOps
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ═════════════════════════════════════════════════════════════
+  # 3. EL CEREBRO — Lambda analizadora/remediadora (Python)
+  #    Recibe el evento, consulta a Bedrock (Claude) como Arquitecto de
+  #    Seguridad, decide, remedia con boto3 y notifica por SNS.
+  # ═════════════════════════════════════════════════════════════
+  AnalyzerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-analyzer-role"
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BedrockInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"  # En produccion: restringir al ARN del modelo / perfil
+        - PolicyName: Ec2Remediation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSecurityGroupRules
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: "*"  # Revoke necesita resolver el SG; no es scopeable por ARN
+        - PolicyName: SnsPublish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  AnalyzerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-analyzer"
+      Role: !GetAtt AnalyzerRole.Arn
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          MODEL_ID: !Ref ModelId
+          SNS_TOPIC_ARN: !Ref AlertTopic
+          AUTO_REMEDIATE: !Ref AutoRemediate
+          PROJECT_NAME: !Ref ProjectName
+      Code:
+        S3Bucket: !Ref DeployBucketName
+        S3Key: !Ref AnalyzerLambdaS3Key
+
+  # Log group explicito para poder borrarlo con el stack (evita logs huerfanos)
+  AnalyzerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-analyzer"
+      RetentionInDays: 3
+
+  # ═════════════════════════════════════════════════════════════
+  # 4. EL GATILLO — Regla de EventBridge
+  #    Captura AuthorizeSecurityGroupIngress (alguien abrio un puerto)
+  #    y dispara la Lambda analizadora.
+  # ═════════════════════════════════════════════════════════════
+  SgIngressRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${ProjectName}-sg-ingress"
+      Description: Detecta aperturas de puertos en Security Groups (via CloudTrail)
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - "AWS API Call via CloudTrail"
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+          eventName:
+            - AuthorizeSecurityGroupIngress
+      State: ENABLED
+      Targets:
+        - Id: AnalyzerTarget
+          Arn: !GetAtt AnalyzerLambda.Arn
+
+  EventBridgeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AnalyzerLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SgIngressRule.Arn
+
+  # ═════════════════════════════════════════════════════════════
+  # 4.b LOS "PROBLEMAS" DE LA DEMO — Security Groups inseguros
+  #     El stack los crea YA configurados de forma insegura para que en
+  #     la demo haya recursos REALES que analizar y remediar. Van taggeados
+  #     con centinela-demo=true para que:
+  #       - el analyzer (event-driven) los IGNORE (no los cierre solo en el
+  #         deploy: queremos que persistan como "problemas" hasta la demo),
+  #       - la Lambda web solo pueda remediar/re-armar ESTOS (scope por tag).
+  #     El tag centinela-problema identifica el caso para re-armarlo.
+  # ═════════════════════════════════════════════════════════════
+  DemoSgSsh:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasVpc
+    Properties:
+      GroupName: !Sub "${ProjectName}-demo-ssh"
+      GroupDescription: "DEMO Centinela - SSH (22) abierto al mundo (problema a remediar)"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: "INSEGURO (demo) - SSH al mundo"
+      Tags:
+        - { Key: centinela-demo, Value: "true" }
+        - { Key: centinela-problema, Value: "ssh-22" }
+        - { Key: Name, Value: !Sub "${ProjectName}-demo-ssh" }
+
+  DemoSgRdp:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasVpc
+    Properties:
+      GroupName: !Sub "${ProjectName}-demo-rdp"
+      GroupDescription: "DEMO Centinela - RDP (3389) abierto al mundo (problema a remediar)"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          CidrIp: 0.0.0.0/0
+          Description: "INSEGURO (demo) - RDP al mundo"
+      Tags:
+        - { Key: centinela-demo, Value: "true" }
+        - { Key: centinela-problema, Value: "rdp-3389" }
+        - { Key: Name, Value: !Sub "${ProjectName}-demo-rdp" }
+
+  DemoSgMysql:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasVpc
+    Properties:
+      GroupName: !Sub "${ProjectName}-demo-mysql"
+      GroupDescription: "DEMO Centinela - MySQL (3306) abierto al mundo (problema a remediar)"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: 0.0.0.0/0
+          Description: "INSEGURO (demo) - MySQL al mundo"
+      Tags:
+        - { Key: centinela-demo, Value: "true" }
+        - { Key: centinela-problema, Value: "mysql-3306" }
+        - { Key: Name, Value: !Sub "${ProjectName}-demo-mysql" }
+
+  DemoSgAll:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasVpc
+    Properties:
+      GroupName: !Sub "${ProjectName}-demo-all"
+      GroupDescription: "DEMO Centinela - TODO el trafico abierto al mundo (problema a remediar)"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: "INSEGURO (demo) - todo el trafico al mundo"
+      Tags:
+        - { Key: centinela-demo, Value: "true" }
+        - { Key: centinela-problema, Value: "all-traffic" }
+        - { Key: Name, Value: !Sub "${ProjectName}-demo-all" }
+
+  # Caso SEGURO (contraste): HTTPS publico es legitimo. El Arquitecto IA
+  # debe reconocerlo y NO remediarlo.
+  DemoSgHttps:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasVpc
+    Properties:
+      GroupName: !Sub "${ProjectName}-demo-https"
+      GroupDescription: "DEMO Centinela - HTTPS (443) publico (caso seguro, NO se remedia)"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: "Legitimo (demo) - HTTPS publico"
+      Tags:
+        - { Key: centinela-demo, Value: "true" }
+        - { Key: centinela-problema, Value: "https-443" }
+        - { Key: Name, Value: !Sub "${ProjectName}-demo-https" }
+
+  # ═════════════════════════════════════════════════════════════
+  # 5. DEMO WEB — Sitio estatico S3 + Lambda Node.js + HTTP API
+  #    Dos columnas: "Alerta tradicional" (tonta) vs "Arquitecto de
+  #    Seguridad IA" (Bedrock analiza el mismo evento).
+  # ═════════════════════════════════════════════════════════════
+  WebFrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+
+  WebFrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebFrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub '${WebFrontendBucket.Arn}/*'
+
+  WebLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-web-role"
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: BedrockInvokeWeb
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+        # Remediacion real de la demo. La Lambda valida en CODIGO que el SG
+        # tenga el tag centinela-demo=true antes de tocarlo: aunque el permiso
+        # sea "*" (revoke/authorize no son scopeables por ARN), solo actua
+        # sobre los SGs de demo.
+        - PolicyName: Ec2DemoRemediation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:AuthorizeSecurityGroupIngress
+                Resource: "*"
+
+  WebLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-web-demo"
+      Role: !GetAtt WebLambdaRole.Arn
+      Handler: index.handler
+      Runtime: nodejs20.x
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          MODEL_ID: !Ref ModelId
+      Code:
+        S3Bucket: !Ref DeployBucketName
+        S3Key: !Ref WebLambdaS3Key
+
+  WebHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${ProjectName}-web-http"
+      Description: Demo taller — API HTTP publica hacia la Lambda del analizador web.
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - content-type
+          - accept
+          - authorization
+        MaxAge: 86400
+
+  WebHttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WebLambda.Arn}/invocations
+      PayloadFormatVersion: '2.0'
+
+  WebHttpApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebHttpApi
+      # POST / (no $default): deja que API Gateway responda el preflight OPTIONS.
+      RouteKey: POST /
+      AuthorizationType: NONE
+      Target: !Join ['/', ['integrations', !Ref WebHttpApiIntegration]]
+
+  WebHttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WebHttpApi
+      StageName: $default
+      AutoDeploy: true
+
+  WebHttpApiLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WebLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebHttpApi}/*/*/*'
+
+# ═════════════════════════════════════════════════════════════
+# OUTPUTS
+# ═════════════════════════════════════════════════════════════
+Outputs:
+  AnalyzerFunctionName:
+    Value: !Ref AnalyzerLambda
+    Description: Nombre de la Lambda analizadora/remediadora
+
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+    Description: ARN del topic SNS de alertas
+
+  TrailName:
+    Value: !Ref SecurityTrail
+    Description: Nombre del trail de CloudTrail
+
+  EventRuleName:
+    Value: !Ref SgIngressRule
+    Description: Nombre de la regla de EventBridge
+
+  FrontendBucket:
+    Value: !Ref WebFrontendBucket
+    Description: Bucket S3 del sitio web estatico (demo comparativa)
+
+  FrontendUrl:
+    Value: !GetAtt WebFrontendBucket.WebsiteURL
+    Description: URL HTTP del website S3 (demo comparativa)
+
+  WebApiUrl:
+    Value: !Sub 'https://${WebHttpApi}.execute-api.${AWS::Region}.amazonaws.com/'
+    Description: URL del HTTP API (backend de la demo web)

@@ -1,0 +1,14 @@
+# Credenciales — NUNCA subir al repo
+.env
+
+# Artefactos de despliegue
+analyzer.zip
+web_lambda.zip
+centinela.env
+.deploy-state
+
+# Temporales
+/tmp/
+*.log
+__pycache__/
+*.pyc

@@ -1,0 +1,26 @@
+{
+  "version": "0",
+  "source": "aws.ec2",
+  "detail-type": "AWS API Call via CloudTrail",
+  "region": "us-east-1",
+  "account": "111122223333",
+  "detail": {
+    "eventSource": "ec2.amazonaws.com",
+    "eventName": "AuthorizeSecurityGroupIngress",
+    "awsRegion": "us-east-1",
+    "userIdentity": { "arn": "arn:aws:iam::111122223333:user/devops" },
+    "requestParameters": {
+      "groupId": "sg-REEMPLAZA-POR-UNO-REAL",
+      "ipPermissions": {
+        "items": [
+          {
+            "ipProtocol": "tcp",
+            "fromPort": 443,
+            "toPort": 443,
+            "ipRanges": { "items": [ { "cidrIp": "0.0.0.0/0" } ] }
+          }
+        ]
+      }
+    }
+  }
+}

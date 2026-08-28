@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Centinela — Auto-Remediación de Seguridad con IA</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>🛡️ Centinela</h1>
+    <p class="sub">Auto-remediación de seguridad <span>real</span> — Amazon Bedrock + Claude Sonnet 4.5</p>
+  </header>
+
+  <main>
+    <section class="intro">
+      <div class="intro-txt">
+        <p>Estos son <strong>Security Groups reales de tu cuenta AWS</strong>. Analízalos con la IA,
+           <strong>ciérralos de verdad</strong> con un clic, o <strong>míralos en la consola</strong>.</p>
+      </div>
+      <div class="toolbar">
+        <button id="refrescar" class="btn-ghost">↻ Refrescar</button>
+        <button id="rearmar" class="btn-ghost">⟳ Re-armar problemas</button>
+        <span id="status" class="status"></span>
+      </div>
+    </section>
+
+    <section id="grid" class="grid">
+      <p class="loading">Cargando problemas reales de tu cuenta…</p>
+    </section>
+  </main>
+
+  <!-- Modal de análisis (ancho, no se alarga dentro de la tarjeta) -->
+  <div id="modal" class="modal" hidden>
+    <div class="modal-box">
+      <button id="modal-close" class="modal-close" aria-label="Cerrar">✕</button>
+      <div class="modal-head">
+        <h2 id="modal-title">Análisis</h2>
+        <code id="modal-sg"></code>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <footer>
+    <span>AWS Community Day Bolivia 2026 — Julián Andrés Castaño · La remediación solo toca SGs de la demo (tag centinela-demo).</span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
