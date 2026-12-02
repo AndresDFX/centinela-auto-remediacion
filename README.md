@@ -30,7 +30,7 @@ Usaremos **AWS CloudTrail + Amazon EventBridge** (detección), **AWS Lambda** (o
 ## Prerrequisito único
 
 - Una cuenta de AWS activa (trabajaremos **100% en la nube** con **AWS CloudShell**).
-- **Claude Sonnet 4.5** habilitado en Amazon Bedrock (ver `Guia-Participantes.md`, paso 0.1).
+- **Claude Sonnet 4.5** habilitado en Amazon Bedrock (ver [`docs/Guia-Participantes.md`](docs/Guia-Participantes.md), paso 0.1).
 
 ---
 
@@ -108,8 +108,9 @@ El stack levanta 5 Security Groups en tu VPC por defecto, **taggeados `centinela
 > deja los 5 SGs intactos (0 remediaciones automáticas) y los marca como "es SG de demo".
 
 > 🔒 **Seguridad:** la Lambda web valida en código que el SG tenga el tag `centinela-demo=true`
-> **antes** de revocar/re-armar. Aunque el permiso IAM sea amplio (`revoke`/`authorize` no son
-> scopeables por ARN), solo puede tocar los SGs de la demo.
+> **antes** de revocar/re-armar. El permiso IAM va amplio por simplicidad del taller; en producción se
+> acota también en IAM, porque `revoke`/`authorize` sí admiten el ARN del Security Group y la condición
+> `aws:ResourceTag/centinela-demo`.
 
 ---
 
@@ -279,3 +280,9 @@ es **operación**, no Bedrock:
 ---
 
 Desarrollado con 🛡️ para AWS Community Day Bolivia 2026 — Julián Andrés Castaño.
+
+
+## Material del taller
+
+- [Guía de participantes](docs/Guia-Participantes.md), con las capturas de la corrida del 19-08-2026 en us-east-1 (el ID de la cuenta y los de los recursos se sustituyeron por valores de ejemplo).
+- [Preguntas frecuentes](docs/FAQ.md).

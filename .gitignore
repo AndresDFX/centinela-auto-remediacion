@@ -12,3 +12,6 @@ centinela.env
 *.log
 __pycache__/
 *.pyc
+
+# Windows / Google Drive
+desktop.ini

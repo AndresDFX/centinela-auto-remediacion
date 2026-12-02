@@ -212,8 +212,11 @@ def _extraer_json(texto):
 def revocar(group_id, permisos_ofensivos):
     """Revoca exactamente las reglas inseguras (no toca el resto del SG)."""
     ip_permissions = [p["boto3"] for p in permisos_ofensivos]
-    ec2.revoke_security_group_ingress(GroupId=group_id, IpPermissions=ip_permissions)
-    return ip_permissions
+    resp = ec2.revoke_security_group_ingress(GroupId=group_id, IpPermissions=ip_permissions)
+    # En la VPC por defecto, revocar una regla que ya no existe NO da error: vuelve
+    # Return=True con la regla en UnknownIpPermissions. Por eso se cuenta lo que de
+    # verdad se quito (RevokedSecurityGroupRules) en vez de dar por hecho que se quito.
+    return resp.get("RevokedSecurityGroupRules") or []
 
 
 def es_sg_demo(group_id):
@@ -322,8 +325,13 @@ def lambda_handler(event, context):
     if debe_remediar:
         try:
             revocadas = revocar(group_id, ofensivos)
-            accion = (f"✅ REMEDIADO AUTOMATICAMENTE: se revocaron {len(revocadas)} regla(s) "
-                      f"insegura(s) del {group_id}. El acceso desde internet quedo cerrado.")
+            if revocadas:
+                accion = (f"✅ REMEDIADO AUTOMATICAMENTE: se revocaron {len(revocadas)} regla(s) "
+                          f"insegura(s) del {group_id}. El acceso desde internet quedo cerrado.")
+            else:
+                debe_remediar = False
+                accion = (f"ℹ️ No habia nada que revocar en {group_id}: la regla ya no existia "
+                          f"(otra invocacion o una persona la cerro antes).")
             print(f"[centinela] {accion}")
         except Exception as exc:  # noqa: BLE001 — en el taller nunca rompemos el flujo
             accion = (f"⚠️ No se pudo revocar la regla del {group_id}: {exc}. "

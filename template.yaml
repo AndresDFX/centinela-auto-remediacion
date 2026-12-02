@@ -203,7 +203,7 @@ Resources:
                   - ec2:DescribeSecurityGroups
                   - ec2:DescribeSecurityGroupRules
                   - ec2:RevokeSecurityGroupIngress
-                Resource: "*"  # Revoke necesita resolver el SG; no es scopeable por ARN
+                Resource: "*"  # Revoke SI admite el ARN del SG y aws:ResourceTag; aqui va abierto por simplicidad del taller
         - PolicyName: SnsPublish
           PolicyDocument:
             Version: '2012-10-17'
@@ -430,8 +430,9 @@ Resources:
                 Resource: "*"
         # Remediacion real de la demo. La Lambda valida en CODIGO que el SG
         # tenga el tag centinela-demo=true antes de tocarlo: aunque el permiso
-        # sea "*" (revoke/authorize no son scopeables por ARN), solo actua
-        # sobre los SGs de demo.
+        # sea "*", solo actua sobre los SGs de demo. En produccion se acota en IAM:
+        # revoke/authorize SI admiten el ARN del security-group y la condicion
+        # aws:ResourceTag/centinela-demo (la validacion en codigo queda como segunda capa).
         - PolicyName: Ec2DemoRemediation
           PolicyDocument:
             Version: '2012-10-17'
